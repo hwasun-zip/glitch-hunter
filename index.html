@@ -21,7 +21,7 @@
 window.GH = window.GH || {};
 
 GH.CONFIG = {
-  version: 'v1.9',   // v1.1: 플레이테스트 피드백으로 튜토리얼과 상황별 안내 추가 (게임 규칙과 수치는 v1.0과 동일)
+  version: 'v2.0',   // v2.0: 지인 10명 피드백 반영 (따발총 30발, 그로기 1.8초, 3타 뒤 빈틈, 작은 바이러스 흩어짐과 파동 저항, 공격별 기록)
   screen: { width: 960, height: 540 },
 
   // ===== 플레이 로그 전송 주소 (구글 Apps Script 웹 앱 URL). 비워 두면 브라우저에만 저장 =====
@@ -56,6 +56,8 @@ GH.CONFIG = {
       { damage: 18, duration: 260, range: 80, height: 56, knockback: 520, lunge: 320, waveSpeed: 700, waveDistance: 280 },
     ],
     comboWindow: 300,     // 다음 타 입력을 받아주는 시간(ms)
+    // v2.0: 3타 뒤 빈틈(ms). 이 동안 이동, 공격, 사격, 방패 불가. 대시로만 끊을 수 있음 ("Z만 누르면 쉽다" 피드백)
+    finisherRecover: 350,
     upSlash: { angle: 40, lift: 380 },  // ↑+Z 올려베기: 파동 각도(도), 첫 올려베기 시 떠오르는 힘(점프당 1회)
     // 대시: 지나간 적에게 피해 + 경직, 대시 직후 짧은 무적(afterSafe)
     // 대시로 친 적은 뒤쪽으로 튕기고 더 오래 경직(stun) → 로봇이 통과해 지나갈 수 있음
@@ -105,7 +107,9 @@ GH.CONFIG = {
       hp: 36, walkSpeed: 90, hopRange: 190, windup: 380, hopSpeed: 300, hopPower: 380,
       recover: 600, damage: 10,
       // v1.4: 분열 직후 0.5초 보호(죽이는 순간의 파동/콤보에 바로 사라지지 않도록), HP 10 → 14
-      mini: { hp: 14, walkSpeed: 140, windup: 320, hopSpeed: 300, damage: 6, scale: 0.6, spawnProtect: 500 },
+      mini: { hp: 14, walkSpeed: 140, windup: 320, hopSpeed: 300, damage: 6, scale: 0.6, spawnProtect: 500,
+        // v2.0: 분열할 때 더 멀리 흩어지고, 파동 피해는 절반 ("분열 몬스터도 Z만 누르면 쉽게 제거" 피드백)
+        scatterX: 260, scatterY: 340, waveDamageMul: 0.5 },
     },
     // 순간이동 해커: 플레이어 등 뒤에 표식(예고) → 순간이동 → 베기 → 빈틈
     hacker: {
@@ -124,7 +128,8 @@ GH.CONFIG = {
     dropChance: 0.2, miniDropChance: 0.08, lifetime: 10000,
     weights: { hp10: 35, hp30: 12, hp50: 4, hpfull: 1, ammo: 30, shield: 5, rapid: 5 },
     shieldTime: 4000,      // 완전 방패: 무엇에 맞아도 HP가 줄지 않는 시간(ms)
-    rapidTime: 5000,       // 따발총: 탄 소모 없이 연사하는 시간(ms)
+    // v2.0: 5초 → 30발. 피하는 동안 시간이 흘러 못 쓰던 문제 (켜 둔 뒤 C를 누를 때만 줄어듦)
+    rapidShots: 30,        // 따발총: 탄 소모 없이 연사하는 발 수
     rapidInterval: 90,     // 따발총 연사 간격(ms)
   },
 
@@ -161,7 +166,8 @@ GH.CONFIG = {
       hoverHeight: 70,            // v0.6: 120 → 70. 땅에서 휘두르면 안 닿고, 점프 공격과 올려베기는 닿는 높이
       failDamageRatio: 0.5,
       // v0.10: 1.5배 3.5초 → 1.25배 2.5초 (그로기 한 번 = 보스 HP의 약 18~23%, 페이즈를 건너뛰지 않으면서 평소 화력의 2.5배 이상)
-      groggy: 2500, groggyDamageMul: 1.25,
+      // v2.0: 2.5초 → 1.8초 (공개 후 무력화 32번 모두 성공, "익숙해지면 쉽다" 피드백). 그로기 한 번 = 보스 HP 25% 미만 기준 유지
+      groggy: 1800, groggyDamageMul: 1.25,
     },
   },
 };
@@ -616,6 +622,7 @@ GH.Run = {
     this.current = {
       sector, attempt: this.attempts[sector], t0: Date.now(),
       hits: 0, damage: 0, patternHits: {}, overload: [], difficulty: this.difficultyFor(sector),
+      atkHits: {}, atkKills: {},
     };
     this.log('attempt_start', { sector, attempt: this.current.attempt, difficulty: this.current.difficulty });
     return this.current.difficulty;
@@ -629,6 +636,14 @@ GH.Run = {
     if (this.run) this.run.damage += amount;
     c.patternHits[source] = (c.patternHits[source] || 0) + 1;
     c.lastSource = source;
+  },
+
+  // v2.0: 어떤 공격으로 적을 맞히고 쓰러뜨렸는지 (z, upslash, wave, shot, rapid, dash)
+  attackHit(src, killed) {
+    const c = this.current;
+    if (!c) return;
+    c.atkHits[src] = (c.atkHits[src] || 0) + 1;
+    if (killed) c.atkKills[src] = (c.atkKills[src] || 0) + 1;
   },
 
   // 무력화 결과: 성공은 "O", 실패는 "X" + 남은 게이지 % (예: X42 = 42% 남기고 실패)
@@ -660,6 +675,8 @@ GH.Run = {
       this.skill = Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100;
       row.skill_score = this.skills[c.sector];
     }
+    // v2.0: 공격별 기록은 별도 행 (상세 열에 hits, kills)
+    this.log('attack', { sector: c.sector, attempt: c.attempt, result, pattern_hits: { hits: c.atkHits, kills: c.atkKills } }, beacon);
     this.log('attempt_end', row, beacon);
   },
 
@@ -780,7 +797,7 @@ GH.Player = class Player {
     // 아이템: 특수 아이템 1칸(섹터를 넘어가도 유지), 완전 방패/따발총 효과 시간
     this.item = GH.Run.carryItem || null;
     this.superUntil = 0;
-    this.rapidUntil = 0;
+    this.rapidAmmo = 0;
     this.immuneMsgAt = 0;   // 맞았을 때 흰 잔상이 천천히 줄어드는 HP
     scene.events.on('postupdate', this.sync, this);
     scene.events.once('shutdown', () => scene.events.off('postupdate', this.sync, this));
@@ -851,8 +868,8 @@ GH.Player = class Player {
       g.beginPath(); g.arc(x, y, 36, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * left, false); g.strokePath();
     }
     // ---- 따발총: 남은 시간 (주황 막대) ----
-    if (t < this.rapidUntil) {
-      const left = (this.rapidUntil - t) / GH.CONFIG.items.rapidTime;
+    if (this.rapidAmmo > 0) {
+      const left = this.rapidAmmo / GH.CONFIG.items.rapidShots;
       g.fillStyle(0x0a0618, 0.8).fillRoundedRect(x - 22, y + 44, 44, 6, 3);
       g.fillStyle(0xff8a3b, 1).fillRoundedRect(x - 21, y + 45, 42 * left, 4, 2);
     }
@@ -969,10 +986,11 @@ GH.Player = class Player {
     if (Phaser.Input.Keyboard.JustDown(k.use) && this.item) this.useItem(time);
 
     // ---- 따발총: 누르고 있으면 탄 소모 없이 연사 ----
-    if (time < this.rapidUntil && k.shoot.isDown && this.state === 'normal' && time >= this.nextShotAt) {
+    if (this.rapidAmmo > 0 && k.shoot.isDown && this.state === 'normal' && time >= this.nextShotAt) {
       this.nextShotAt = time + GH.CONFIG.items.rapidInterval;
+      this.rapidAmmo -= 1;
       const b = this.scene.spawnPlayerBullet(s.x + this.facing * 26, s.y - 2 + Phaser.Math.Between(-4, 4), this.facing * sc.speed, 0, sc.damage, false);
-      if (b) b.setTintFill(0xff8a3b);
+      if (b) { b.setTintFill(0xff8a3b); b.src = 'rapid'; }
       this.view.x -= this.facing * 2;
       GH.Sfx.rapidShot();
     } else
@@ -1048,8 +1066,8 @@ GH.Player = class Player {
       this.superUntil = time + c.shieldTime;
       this.scene.popText(this.sprite.x, this.sprite.y - 64, '완전 방패!', '#ffd34f', 20);
     } else if (type === 'rapid') {
-      this.rapidUntil = time + c.rapidTime;
-      this.scene.popText(this.sprite.x, this.sprite.y - 64, '따발총! (C 누르고 있기)', '#ff8a3b', 18);
+      this.rapidAmmo = c.rapidShots;
+      this.scene.popText(this.sprite.x, this.sprite.y - 64, `따발총 ${c.rapidShots}발! (C 누르고 있기)`, '#ff8a3b', 18);
     }
     this.scene.cameras.main.flash(120, 255, 220, 120);
     GH.Run.itemEvent('use', type);
@@ -1087,7 +1105,7 @@ GH.Player = class Player {
 
     this.hitbox = {
       rect: new Phaser.Geom.Rectangle(0, 0, atk.range, up ? atk.range : atk.height),
-      damage: atk.damage, knockback: atk.knockback, finisher: index === 2, hitTargets: new Set(), up,
+      damage: atk.damage, knockback: atk.knockback, finisher: index === 2, hitTargets: new Set(), up, src: up ? 'upslash' : 'z',
     };
 
     // 앞으로(또는 대각선 위로) 날아가는 에너지 파동 (근접 판정과 같은 대상은 한 번만 맞음)
@@ -1128,6 +1146,21 @@ GH.Player = class Player {
     this.slashFx = null;
     this.state = 'normal';
     this.lastAttackEnd = this.scene.time.now;
+    // v2.0: 3타가 끝나면 짧은 빈틈. 연타로 바로 1타로 돌아가지 못함 (대시로만 끊을 수 있음)
+    if (this.comboIndex >= 2 && this.cfg.finisherRecover > 0) {
+      this.comboIndex = -1;
+      this.comboQueued = false;
+      this.state = 'recover';
+      this.sprite.setVelocityX(0);
+      this.view.setTint(0x9a8cc8);
+      const rid = this.recoverId = (this.recoverId || 0) + 1;
+      this.scene.time.delayedCall(this.cfg.finisherRecover, () => {
+        if (this.recoverId !== rid) return;
+        if (this.state === 'recover') this.state = 'normal';
+        this.view.clearTint();
+      });
+      return;
+    }
     if (this.comboQueued) {
       this.startAttack(this.comboIndex < 2 ? this.comboIndex + 1 : 0);
     } else if (this.comboIndex >= 2) {
@@ -1145,6 +1178,7 @@ GH.Player = class Player {
 
   startDash(time) {
     const d = this.cfg.dash;
+    if (this.state === 'recover') { this.recoverId = (this.recoverId || 0) + 1; this.view.clearTint(); }
     this.cancelAttack();   // 공격 중에도 대시로 캔슬 가능 (회피 우선)
 
     let dir = this.facing;
@@ -1155,7 +1189,7 @@ GH.Player = class Player {
     this.state = 'dash';
     this.dashReadyAt = time + d.cooldown;
     // 대시 공격 판정: 지나가는 적에게 피해
-    this.dashHit = { damage: d.damage, knockback: d.knockback, finisher: false, hitTargets: new Set() };
+    this.dashHit = { damage: d.damage, knockback: d.knockback, finisher: false, hitTargets: new Set(), src: 'dash' };
     this.sprite.body.setAllowGravity(false);
     this.sprite.setVelocity(dir * d.speed, 0);
     GH.Sfx.dash();
@@ -1685,7 +1719,8 @@ GH.Virus = class Virus extends GH.Enemy {
     const protect = GH.CONFIG.enemies.virus.mini.spawnProtect;
     [-1, 1].forEach((side) => {
       const m = new GH.Virus(scene, x + side * 16, y - 6, true);
-      m.sprite.setVelocity(side * 180, -260);
+      const mc = GH.CONFIG.enemies.virus.mini;
+      m.sprite.setVelocity(side * mc.scatterX, -mc.scatterY);
       m.setState('stun', scene.time.now, 400);
       // 태어난 직후 잠깐은 공격받지 않음 (깜빡임으로 표시)
       m.untargetable = true;
@@ -2003,7 +2038,7 @@ GH.Tutorial = class Tutorial {
     this.steps = [
       { key: '← →', text: '방향키로 좌우로 움직여 보세요', done: () => Math.abs(p.sprite.x - this.startX) > 120 },
       { key: '↑ / Space', text: '점프! 길게 누르면 더 높이 뛰어요', done: () => !p.onGround && p.sprite.body.velocity.y < 0 },
-      { key: 'Z Z Z', text: 'Z를 연타하면 3타 콤보! 휘두를 때마다 파동이 날아가요', done: () => p.comboIndex === 2 },
+      { key: 'Z Z Z', text: 'Z를 연타하면 3타 콤보! 3타 뒤엔 잠깐 빈틈이 생겨요 (대시로 끊기)', done: () => p.comboIndex === 2 },
       { key: '↑ + Z', text: '↑를 누른 채 Z: 올려베기. 공중의 적을 노려요', done: () => p.hitbox && p.hitbox.up },
       { key: 'X', text: '대시! 잠깐 무적이 되어 적과 공격을 뚫고 지나가요', done: () => p.state === 'dash' },
       { key: '↓ (누르고 있기)', text: '방패! 정면 공격을 막아요. 막을수록 게이지가 줄어요', done: () => p.state === 'guard' && this.heldGuard() },
@@ -2089,7 +2124,7 @@ GH.ITEMS = {
   hpfull: { label: 'MAX',  heal: 999, color: 0xffe14f, name: 'HP 풀충전' },
   ammo:   { label: '+1',   ammo: 1,   color: 0x35f2ff, name: '탄약 +1' },
   shield: { label: '',     stored: true, color: 0xffd34f, name: '완전 방패', desc: '4초 무적' },
-  rapid:  { label: '',     stored: true, color: 0xff8a3b, name: '따발총', desc: '5초 연사' },
+  rapid:  { label: '',     stored: true, color: 0xff8a3b, name: '따발총', desc: '30발 연사' },
 };
 
 GH.Items = {
@@ -3040,7 +3075,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
     this.pbullets.getChildren().slice().forEach((b) => {
       const hitEnemy = this.enemies.find((e) => e.alive && !e.untargetable && Phaser.Geom.Intersects.RectangleToRectangle(b.getBounds(), e.sprite.getBounds()));
       if (hitEnemy) {
-        this.onHitEnemy(hitEnemy, { damage: b.damage, knockback: GH.CONFIG.player.shot.knockback, finisher: false, dir: Math.sign(b.body.velocity.x) || 1, light: true, srcY: b.y });
+        this.onHitEnemy(hitEnemy, { damage: b.damage, knockback: GH.CONFIG.player.shot.knockback, finisher: false, dir: Math.sign(b.body.velocity.x) || 1, light: true, srcY: b.y, src: b.src || 'shot' });
         b.destroy();
       } else if (b.x < -50 || b.x > this.worldW + 50) b.destroy();
     });
@@ -3098,7 +3133,11 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
       const srcY = hb.srcY !== undefined ? hb.srcY : this.player.sprite.y;
       if (e.blocks(attackDir, srcY)) { this.onShieldBlock(e); return; }
     }
-    const killed = e.hit(hb.damage, dir, hb.knockback, hb.finisher, hb.extraStun || 0);
+    // v2.0: 작은 분열 바이러스는 파동 피해를 덜 받음
+    let dmg = hb.damage;
+    if (e.mini && hb.src === 'wave') dmg = Math.max(1, Math.round(dmg * GH.CONFIG.enemies.virus.mini.waveDamageMul));
+    const killed = e.hit(dmg, dir, hb.knockback, hb.finisher, hb.extraStun || 0);
+    GH.Run.attackHit(hb.src || 'other', killed);
 
     const stop = killed ? GH.CONFIG.hitstop.kill : hb.finisher ? GH.CONFIG.hitstop.finisher : hb.light ? 25 : GH.CONFIG.hitstop.normal;
     this.hitstop(stop);
@@ -3207,7 +3246,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
         if (!e.alive || e.untargetable || w.hitTargets.has(e)) return;
         if (Phaser.Geom.Intersects.RectangleToRectangle(wr, e.sprite.getBounds())) {
           w.hitTargets.add(e);
-          this.onHitEnemy(e, { damage: w.damage, knockback: w.knockback, finisher: w.big, dir: w.dir, srcY: w.img.y });
+          this.onHitEnemy(e, { damage: w.damage, knockback: w.knockback, finisher: w.big, dir: w.dir, srcY: w.img.y, src: 'wave' });
         }
       });
       // 적 탄 지우기
