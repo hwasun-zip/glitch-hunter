@@ -21,8 +21,9 @@
 window.GH = window.GH || {};
 
 GH.CONFIG = {
-  version: 'v2.1',   // v2.0: 지인 10명 피드백 반영 (따발총 30발, 그로기 1.8초, 3타 뒤 빈틈, 작은 바이러스 흩어짐과 파동 저항, 공격별 기록)
+  version: 'v2.2',   // v2.0: 지인 10명 피드백 반영 (따발총 30발, 그로기 1.8초, 3타 뒤 빈틈, 작은 바이러스 흩어짐과 파동 저항, 공격별 기록)
                      // v2.1: 패링하면 탄 +1, 보스전 보급 캡슐, 새 몬스터 가시 버그 ("Z만 쓰면 된다, 보스전이 기다림의 반복" 피드백)
+                     // v2.2: 가시 버그에 가시 주기(접힘, 빛남 예고, 섬), 돌진형 돌진 중 슈퍼아머, 아이템 드롭 소폭 증가 ("가시 버그의 역할이 안 보인다" 피드백)
   screen: { width: 960, height: 540 },
 
   // ===== 플레이 로그 전송 주소 (구글 Apps Script 웹 앱 URL). 비워 두면 브라우저에만 저장 =====
@@ -89,6 +90,7 @@ GH.CONFIG = {
       windup: 550,          // 예고 시간(ms) - 플레이어가 반응할 수 있는 시간
       chargeSpeed: 460, chargeTime: 800, recover: 800,
       chargeDamage: 14, touchDamage: 6,
+      armorOnCharge: true,  // v2.2: 돌진 중에는 맞아도 끊기지 않음(피해는 받음). 피한 뒤 숨 고를 때가 공격 타이밍
     },
     // 원거리형: 거리를 두고 예고 후 탄 발사 (탄은 공격으로 베어서 지울 수 있음)
     shooter: {
@@ -120,7 +122,8 @@ GH.CONFIG = {
       doubleBlink: true, secondGap: 280, secondMarkRatio: 0.7,
     },
     // v2.1: 가시 버그. 근접(Z, 올려베기)으로 치면 가시에 찔려 내가 피해를 받음. 파동, 사격, 대시로는 안전
-    spike: { hp: 32, walkSpeed: 50, chaseRange: 240, touchDamage: 8, reflect: 8 },
+    // v2.2: 가시가 접힘(안전) → 빛남(예고) → 섬(근접 반사) 주기. 가시가 섰을 때만 반사
+    spike: { hp: 32, walkSpeed: 50, chaseRange: 240, touchDamage: 8, calmTouch: 4, reflect: 8, calm: 2000, warn: 500, spiky: 1500 },
     hitStun: 220,           // 맞으면 행동이 끊기는 시간(ms)
   },
 
@@ -128,7 +131,8 @@ GH.CONFIG = {
   // 적이 쓰러질 때 dropChance 확률로 떨어짐(작은 바이러스는 miniDropChance). weights는 종류별 비율
   items: {
     // v1.8: 드롭 35% → 20%, 작은 보상(+10, 탄약) 위주로. 적을 늘리면 드롭도 늘어나는 점을 고려
-    dropChance: 0.2, miniDropChance: 0.08, lifetime: 10000,
+    // v2.2: 20% → 26%, 작은 바이러스 8% → 10% (어려워진 만큼 조금만)
+    dropChance: 0.26, miniDropChance: 0.1, lifetime: 10000,
     weights: { hp10: 35, hp30: 12, hp50: 4, hpfull: 1, ammo: 30, shield: 5, rapid: 5 },
     shieldTime: 4000,      // 완전 방패: 무엇에 맞아도 HP가 줄지 않는 시간(ms)
     // v2.0: 5초 → 30발. 피하는 동안 시간이 흘러 못 쓰던 문제 (켜 둔 뒤 C를 누를 때만 줄어듦)
@@ -271,6 +275,20 @@ GH.makeTextures = function (scene) {
   g.fillRoundedRect(8, 32, 10, 8, 3);
   g.fillRoundedRect(28, 32, 10, 8, 3);
   g.generateTexture('spikebug', 48, 40);
+  // 가시를 접은 모습 (같은 몸, 가시 대신 작은 돌기)
+  g.clear();
+  g.fillStyle(0x8a4a2a, 1);
+  [[10, 9], [20, 7], [30, 7], [40, 9]].forEach(([x, y]) => g.fillCircle(x, y, 3));
+  g.fillStyle(0xc4561f, 1);
+  g.fillRoundedRect(4, 9, 40, 24, 10);
+  g.fillStyle(C.robotFace, 1);
+  g.fillRoundedRect(20, 14, 18, 11, 4);
+  g.fillStyle(0x9ad7ff, 1);
+  g.fillRect(26, 18, 8, 3);
+  g.fillStyle(0x7a3010, 1);
+  g.fillRoundedRect(8, 32, 10, 8, 3);
+  g.fillRoundedRect(28, 32, 10, 8, 3);
+  g.generateTexture('spikebug_calm', 48, 40);
 
   // ---- 원거리형 잡몹 "스팸 드론" 40x34 ----
   g.clear();
@@ -1508,6 +1526,23 @@ GH.Charger = class Charger extends GH.Enemy {
     }
   }
 
+  // v2.2: 돌진 중 슈퍼아머. 피해는 받지만 끊기거나 밀려나지 않음 (방패에 막힌 경우(피해 0)는 그대로 튕김)
+  hit(damage, dir, knockback, finisher, extraStun = 0) {
+    if (this.cfg.armorOnCharge && this.alive && this.state === 'charge' && damage > 0) {
+      this.hp = Math.max(0, this.hp - damage);
+      this.view.setTintFill(0xffffff);
+      this.scene.time.delayedCall(70, () => { if (this.alive) this.view.clearTint(); });
+      if (!this.armorMsgAt || this.scene.time.now > this.armorMsgAt) {
+        this.armorMsgAt = this.scene.time.now + 600;
+        this.scene.popText(this.sprite.x, this.sprite.y - 56, 'ARMOR', '#ff8a3b', 16);
+      }
+      this.scene.hint('charger_armor', '돌진 중인 버그는 맞아도 멈추지 않아요! 피한 뒤 숨 고를 때 공격하세요');
+      if (this.hp <= 0) { this.die(dir); return true; }
+      return false;
+    }
+    return super.hit(damage, dir, knockback, finisher, extraStun);
+  }
+
   // 플레이어와 닿았을 때 주는 피해
   contactDamage() {
     if (!this.alive || this.state === 'stun') return 0;
@@ -1520,16 +1555,39 @@ GH.SpikeBug = class SpikeBug extends GH.Enemy {
   constructor(scene, x, y) {
     super(scene, x, y, 'spikebug', GH.scaleCfg(GH.CONFIG.enemies.spike, scene.difficulty || 1, [], ['walkSpeed']), false);
     this.name = 'spikebug';
-    this.spiky = true;
+    this.spiky = false;
     this.sprite.body.setSize(38, 30).setOffset(5, 10);
     this.setFacing(-1);
     this.setState('patrol', 0);
+    // v2.2: 가시 주기 (맞아서 경직돼도 주기는 계속 흐름). 시작 시점을 흩어 여러 마리가 동시에 서지 않게
+    this.phase = 'calm';
+    this.phaseUntil = (scene.time.now || 0) + Phaser.Math.Between(400, this.cfg.calm);
+    this.view.setTexture('spikebug_calm');
+  }
+
+  updateSpikes(time, player) {
+    const c = this.cfg;
+    if (time < this.phaseUntil) {
+      if (this.phase === 'warn') this.view.setTintFill(Math.floor(time / 70) % 2 ? 0xffe14f : 0xffffff);
+      return;
+    }
+    if (this.phase === 'calm') {
+      this.phase = 'warn'; this.phaseUntil = time + c.warn;
+    } else if (this.phase === 'warn') {
+      this.phase = 'spiky'; this.phaseUntil = time + c.spiky; this.spiky = true;
+      this.view.clearTint(); this.view.setTexture('spikebug');
+      if (player && Math.abs(player.sprite.x - this.sprite.x) < 520) this.scene.hint('spikebug', '가시 버그! 몸이 빛나면 가시가 서요. 가시가 섰을 때 Z로 치면 찔려요 (파동, 사격, 대시는 안전)');
+    } else {
+      this.phase = 'calm'; this.phaseUntil = time + c.calm; this.spiky = false;
+      this.view.setTexture('spikebug_calm');
+    }
   }
 
   update(time, player) {
     if (!this.alive) return;
     const s = this.sprite, p = player.sprite, c = this.cfg;
     const dx = p.x - s.x;
+    this.updateSpikes(time, player);
     if (this.state === 'stun') {
       s.setVelocityX(s.body.velocity.x * 0.88);
       if (time >= this.stateUntil) { this.homeX = s.x; this.setState('patrol', time); }
@@ -1538,17 +1596,16 @@ GH.SpikeBug = class SpikeBug extends GH.Enemy {
     if (player.state !== 'dead' && Math.abs(dx) < c.chaseRange && Math.abs(p.y - s.y) < 90) {
       this.setFacing(Math.sign(dx) || 1);
       s.setVelocityX(this.facing * c.walkSpeed * 1.3);
-      this.scene.hint('spikebug', '가시 버그! Z로 치면 가시에 찔려요. 파동, 사격(C), 대시로 잡으세요');
     } else {
       s.setVelocityX(this.facing * c.walkSpeed);
       if (Math.abs(s.x - this.homeX) > 80 || s.body.blocked.left || s.body.blocked.right) this.setFacing(s.x > this.homeX ? -1 : 1);
     }
-    this.view.setAngle(Math.sin(time / 90) * 4);
+    this.view.setAngle(this.spiky ? Math.sin(time / 90) * 4 : 0);
   }
 
   contactDamage() {
     if (!this.alive || this.state === 'stun') return 0;
-    return this.cfg.touchDamage;
+    return this.spiky ? this.cfg.touchDamage : this.cfg.calmTouch;
   }
 };
 
@@ -3202,7 +3259,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
     if (e.spiky && (hb.src === 'z' || hb.src === 'upslash')) {
       const r = this.player.takeDamage(GH.CONFIG.enemies.spike.reflect, e.sprite.x, 'touch', 'spikebug_reflect');
       if (r === 'hit') this.popText(this.player.sprite.x, this.player.sprite.y - 60, '가시!', '#ffb13b', 18);
-      this.hint('spikebug', '가시 버그! Z로 치면 가시에 찔려요. 파동, 사격(C), 대시로 잡으세요');
+      this.hint('spikebug', '가시 버그! 몸이 빛나면 가시가 서요. 가시가 섰을 때 Z로 치면 찔려요 (파동, 사격, 대시는 안전)');
     }
 
     const stop = killed ? GH.CONFIG.hitstop.kill : hb.finisher ? GH.CONFIG.hitstop.finisher : hb.light ? 25 : GH.CONFIG.hitstop.normal;
@@ -3552,8 +3609,9 @@ GH.Sector2Scene = class Sector2Scene extends GH.SectorScene {
     this.enemies.push(new GH.Shooter(this, 1450, 230));
     this.enemies.push(new GH.Charger(this, 2050, groundY - 25));
     this.enemies.push(new GH.Charger(this, 1250, groundY - 25));
-    // v2.1: 가시 버그 (방패 잡몹 사이)
+    // v2.1: 가시 버그 (방패 잡몹 사이), v2.2: 레이저 벽 앞에 1마리 추가
     this.enemies.push(new GH.SpikeBug(this, 2450, groundY - 25));
+    this.enemies.push(new GH.SpikeBug(this, 820, groundY - 25));
   }
 
   spawnHazards() {
@@ -3599,6 +3657,7 @@ GH.Sector3Scene = class Sector3Scene extends GH.SectorScene {
     // v2.1: 가시 버그 (해커 소개 앞, 바이러스 떼 앞)
     this.enemies.push(new GH.SpikeBug(this, 1050, groundY - 25));
     this.enemies.push(new GH.SpikeBug(this, 2520, groundY - 25));
+    this.enemies.push(new GH.SpikeBug(this, 3150, groundY - 25));   // v2.2: 마지막 조합 구간
   }
 
   spawnHazards() {
