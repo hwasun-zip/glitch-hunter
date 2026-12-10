@@ -21,7 +21,8 @@
 window.GH = window.GH || {};
 
 GH.CONFIG = {
-  version: 'v2.0',   // v2.0: 지인 10명 피드백 반영 (따발총 30발, 그로기 1.8초, 3타 뒤 빈틈, 작은 바이러스 흩어짐과 파동 저항, 공격별 기록)
+  version: 'v2.1',   // v2.0: 지인 10명 피드백 반영 (따발총 30발, 그로기 1.8초, 3타 뒤 빈틈, 작은 바이러스 흩어짐과 파동 저항, 공격별 기록)
+                     // v2.1: 패링하면 탄 +1, 보스전 보급 캡슐, 새 몬스터 가시 버그 ("Z만 쓰면 된다, 보스전이 기다림의 반복" 피드백)
   screen: { width: 960, height: 540 },
 
   // ===== 플레이 로그 전송 주소 (구글 Apps Script 웹 앱 URL). 비워 두면 브라우저에만 저장 =====
@@ -118,6 +119,8 @@ GH.CONFIG = {
       slashRange: 74, damage: 14, recover: 900, cooldown: 1200,
       doubleBlink: true, secondGap: 280, secondMarkRatio: 0.7,
     },
+    // v2.1: 가시 버그. 근접(Z, 올려베기)으로 치면 가시에 찔려 내가 피해를 받음. 파동, 사격, 대시로는 안전
+    spike: { hp: 32, walkSpeed: 50, chaseRange: 240, touchDamage: 8, reflect: 8 },
     hitStun: 220,           // 맞으면 행동이 끊기는 시간(ms)
   },
 
@@ -131,6 +134,7 @@ GH.CONFIG = {
     // v2.0: 5초 → 30발. 피하는 동안 시간이 흘러 못 쓰던 문제 (켜 둔 뒤 C를 누를 때만 줄어듦)
     rapidShots: 30,        // 따발총: 탄 소모 없이 연사하는 발 수
     rapidInterval: 90,     // 따발총 연사 간격(ms)
+    parryAmmo: 1,          // v2.1: 적 탄을 베면(패링) 탄 +1 (충전을 기다리는 대신 탄막에 들어가 탄을 버는 선택)
   },
 
   // ===== 섹터 2 지형 장애물 (방패로 못 막음) =====
@@ -148,6 +152,8 @@ GH.CONFIG = {
   boss: {
     hp: 700,                      // v0.5: 420 → 700 (플레이 로그에서 보스전이 30초 미만, 무력화가 1번만 발생)
     touchDamage: 8,
+    // v2.1: 보급 캡슐. 첫 캡슐은 12초 뒤, 이후 20초마다. 그림자 예고 뒤 떨어져 아이템이 됨 (무력화 중에는 미룸)
+    capsule: { first: 12000, interval: 20000, warn: 1200, weights: { hp10: 30, hp30: 15, ammo: 35, shield: 10, rapid: 10 } },
     idle: 900,                    // 패턴 사이 쉬는 시간(ms)
     phase2At: 0.5,                // HP 50% 이하 → 2페이즈 (예고 시간 단축, 속도 증가)
     phase2Speed: 0.8,             // 2페이즈 예고/쉬는 시간 배율
@@ -250,6 +256,21 @@ GH.makeTextures = function (scene) {
   g.fillStyle(C.neonCyan, 1);                  // 글리치 조각
   g.fillRect(6, 14, 5, 3);
   g.generateTexture('charger', 48, 40);
+
+  // ---- v2.1 가시 버그 48x40 (온몸에 가시) ----
+  g.clear();
+  g.fillStyle(0xffb13b, 1);
+  [[6, 10], [14, 3], [24, 0], [34, 3], [42, 10], [2, 22], [46, 22]].forEach(([x, y]) => g.fillTriangle(x - 4, y + 9, x, y, x + 4, y + 9));
+  g.fillStyle(0xc4561f, 1);
+  g.fillRoundedRect(4, 9, 40, 24, 10);          // 몸
+  g.fillStyle(C.robotFace, 1);
+  g.fillRoundedRect(20, 14, 18, 11, 4);         // 바이저
+  g.fillStyle(C.neonYellow, 1);
+  g.fillRect(26, 18, 8, 3);
+  g.fillStyle(0x7a3010, 1);
+  g.fillRoundedRect(8, 32, 10, 8, 3);
+  g.fillRoundedRect(28, 32, 10, 8, 3);
+  g.generateTexture('spikebug', 48, 40);
 
   // ---- 원거리형 잡몹 "스팸 드론" 40x34 ----
   g.clear();
@@ -1491,6 +1512,43 @@ GH.Charger = class Charger extends GH.Enemy {
   contactDamage() {
     if (!this.alive || this.state === 'stun') return 0;
     return this.state === 'charge' ? this.cfg.chargeDamage : this.cfg.touchDamage;
+  }
+};
+
+// ---- v2.1 가시 버그: 천천히 다가옴. 근접 공격으로 치면 가시 반사 피해 ----
+GH.SpikeBug = class SpikeBug extends GH.Enemy {
+  constructor(scene, x, y) {
+    super(scene, x, y, 'spikebug', GH.scaleCfg(GH.CONFIG.enemies.spike, scene.difficulty || 1, [], ['walkSpeed']), false);
+    this.name = 'spikebug';
+    this.spiky = true;
+    this.sprite.body.setSize(38, 30).setOffset(5, 10);
+    this.setFacing(-1);
+    this.setState('patrol', 0);
+  }
+
+  update(time, player) {
+    if (!this.alive) return;
+    const s = this.sprite, p = player.sprite, c = this.cfg;
+    const dx = p.x - s.x;
+    if (this.state === 'stun') {
+      s.setVelocityX(s.body.velocity.x * 0.88);
+      if (time >= this.stateUntil) { this.homeX = s.x; this.setState('patrol', time); }
+      return;
+    }
+    if (player.state !== 'dead' && Math.abs(dx) < c.chaseRange && Math.abs(p.y - s.y) < 90) {
+      this.setFacing(Math.sign(dx) || 1);
+      s.setVelocityX(this.facing * c.walkSpeed * 1.3);
+      this.scene.hint('spikebug', '가시 버그! Z로 치면 가시에 찔려요. 파동, 사격(C), 대시로 잡으세요');
+    } else {
+      s.setVelocityX(this.facing * c.walkSpeed);
+      if (Math.abs(s.x - this.homeX) > 80 || s.body.blocked.left || s.body.blocked.right) this.setFacing(s.x > this.homeX ? -1 : 1);
+    }
+    this.view.setAngle(Math.sin(time / 90) * 4);
+  }
+
+  contactDamage() {
+    if (!this.alive || this.state === 'stun') return 0;
+    return this.cfg.touchDamage;
   }
 };
 
@@ -2853,6 +2911,8 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
     // v1.8: 돌진형 3 → 5, 드론 3 → 4 ("섹터 1이 쉽다" + 아이템 추가로 압박 보강)
     [800, 1150, 1350, 1800, 2000].forEach((x) => this.enemies.push(new GH.Charger(this, x, groundY - 25)));
     [[1020, 300], [1550, 250], [1700, 280], [2300, 260]].forEach(([x, y]) => this.enemies.push(new GH.Shooter(this, x, y)));
+    // v2.1: 가시 버그 2 (Z가 정답이 아닌 적)
+    [1600, 2200].forEach((x) => this.enemies.push(new GH.SpikeBug(this, x, groundY - 25)));
   }
 
   spawnHazards() { /* 섹터 1은 장애물 없음 */ }
@@ -3119,7 +3179,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
       if (Phaser.Geom.Intersects.RectangleToRectangle(hb.rect, b.getBounds())) {
         GH.Sfx.parry();
         this.burst(b.x, b.y, 8, GH.COLORS.neonYellow);
-        this.popText(b.x, b.y - 20, 'PARRY', '#ffe14f', 18);
+        this.onParry(b);
         b.destroy();
       }
     });
@@ -3138,6 +3198,12 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
     if (e.mini && hb.src === 'wave') dmg = Math.max(1, Math.round(dmg * GH.CONFIG.enemies.virus.mini.waveDamageMul));
     const killed = e.hit(dmg, dir, hb.knockback, hb.finisher, hb.extraStun || 0);
     GH.Run.attackHit(hb.src || 'other', killed);
+    // v2.1: 가시 버그를 근접으로 치면 가시 반사 피해
+    if (e.spiky && (hb.src === 'z' || hb.src === 'upslash')) {
+      const r = this.player.takeDamage(GH.CONFIG.enemies.spike.reflect, e.sprite.x, 'touch', 'spikebug_reflect');
+      if (r === 'hit') this.popText(this.player.sprite.x, this.player.sprite.y - 60, '가시!', '#ffb13b', 18);
+      this.hint('spikebug', '가시 버그! Z로 치면 가시에 찔려요. 파동, 사격(C), 대시로 잡으세요');
+    }
 
     const stop = killed ? GH.CONFIG.hitstop.kill : hb.finisher ? GH.CONFIG.hitstop.finisher : hb.light ? 25 : GH.CONFIG.hitstop.normal;
     this.hitstop(stop);
@@ -3154,6 +3220,17 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
     this.lastHitTime = this.time.now;
     this.comboText.setText(`${this.comboCount} HIT`).setAlpha(1).setScale(1.4);
     this.tweens.add({ targets: this.comboText, scale: 1, duration: 150, ease: 'Back.Out' });
+  }
+
+  // v2.1: 패링하면 탄 +1 (가득 차 있으면 그대로)
+  onParry(b) {
+    const pl = this.player;
+    const max = pl.cfg.shot.maxAmmo;
+    const gain = pl.ammo < max ? GH.CONFIG.items.parryAmmo : 0;
+    pl.ammo = Math.min(max, pl.ammo + GH.CONFIG.items.parryAmmo);
+    this.popText(b.x, b.y - 20, gain ? 'PARRY 탄+1' : 'PARRY', '#ffe14f', 18);
+    GH.Run.attackHit('parry', false);
+    if (gain) this.hint('parry_ammo', '적 탄을 베면(패링) 탄약이 1발 충전돼요!');
   }
 
   onShieldBlock(e) {
@@ -3220,7 +3297,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
     if (!this.waves) this.waves = [];
     this.waves.push({
       img, dir, big, hitTargets, cos: Math.cos(rad), sin: Math.sin(rad),
-      speed: atk.waveSpeed, maxDist: atk.waveDistance, traveled: 0,
+      speed: atk.waveSpeed, maxDist: atk.waveDistance, traveled: 0, armAt: 36,   // v2.1: 칼끝을 벗어난 뒤부터 명중 (가까운 적은 근접 판정이 맡음)
       damage: atk.damage, knockback: atk.knockback,
     });
   }
@@ -3243,7 +3320,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
       }
       const wr = w.img.getBounds();
       this.enemies.forEach((e) => {
-        if (!e.alive || e.untargetable || w.hitTargets.has(e)) return;
+        if (!e.alive || e.untargetable || w.hitTargets.has(e) || w.traveled < (w.armAt || 0)) return;
         if (Phaser.Geom.Intersects.RectangleToRectangle(wr, e.sprite.getBounds())) {
           w.hitTargets.add(e);
           this.onHitEnemy(e, { damage: w.damage, knockback: w.knockback, finisher: w.big, dir: w.dir, srcY: w.img.y, src: 'wave' });
@@ -3254,7 +3331,7 @@ GH.SectorScene = class SectorScene extends Phaser.Scene {
         if (Phaser.Geom.Intersects.RectangleToRectangle(wr, b.getBounds())) {
           GH.Sfx.parry();
           this.burst(b.x, b.y, 8, GH.COLORS.neonYellow);
-          this.popText(b.x, b.y - 20, 'PARRY', '#ffe14f', 18);
+          this.onParry(b);
           b.destroy();
         }
       });
@@ -3475,6 +3552,8 @@ GH.Sector2Scene = class Sector2Scene extends GH.SectorScene {
     this.enemies.push(new GH.Shooter(this, 1450, 230));
     this.enemies.push(new GH.Charger(this, 2050, groundY - 25));
     this.enemies.push(new GH.Charger(this, 1250, groundY - 25));
+    // v2.1: 가시 버그 (방패 잡몹 사이)
+    this.enemies.push(new GH.SpikeBug(this, 2450, groundY - 25));
   }
 
   spawnHazards() {
@@ -3517,6 +3596,9 @@ GH.Sector3Scene = class Sector3Scene extends GH.SectorScene {
     this.enemies.push(new GH.Virus(this, 2730, groundY - 25));
     this.enemies.push(new GH.Shooter(this, 2800, 260));
     this.enemies.push(new GH.Hacker(this, 3050, groundY - 28));
+    // v2.1: 가시 버그 (해커 소개 앞, 바이러스 떼 앞)
+    this.enemies.push(new GH.SpikeBug(this, 1050, groundY - 25));
+    this.enemies.push(new GH.SpikeBug(this, 2520, groundY - 25));
   }
 
   spawnHazards() {
@@ -3564,6 +3646,38 @@ GH.BossScene = class BossScene extends GH.SectorScene {
     this.calloutText = this.add.text(480, 150, '', {
       ...font, fontSize: '26px', fontStyle: 'bold', color: '#ffe14f', stroke: '#ff3b6b', strokeThickness: 6,
     }).setOrigin(0.5).setScrollFactor(0).setDepth(150).setAlpha(0);
+    this.scheduleCapsule(GH.CONFIG.boss.capsule.first);
+  }
+
+  // ===== v2.1 보급 캡슐 =====
+  scheduleCapsule(delay) {
+    this.time.delayedCall(delay, () => this.dropCapsule());
+  }
+
+  dropCapsule() {
+    if (this.cleared || !this.boss || !this.boss.alive || this.player.state === 'dead') return;
+    const cc = GH.CONFIG.boss.capsule;
+    if (['intro', 'overload', 'groggy'].includes(this.boss.state)) { this.scheduleCapsule(3000); return; }
+    const x = Phaser.Math.Between(80, GH.CONFIG.screen.width - 80);
+    const gy = GH.CONFIG.world.groundY;
+    const type = GH.Items.roll(cc.weights);
+    const shadow = this.add.ellipse(x, gy - 3, 16, 6, GH.COLORS.neonCyan, 0.55).setDepth(5);
+    this.tweens.add({ targets: shadow, scaleX: 3, scaleY: 2, duration: cc.warn });
+    const cap = this.add.rectangle(x, -30, 22, 30, 0xffe14f, 1).setStrokeStyle(3, GH.COLORS.neonCyan).setDepth(9);
+    this.hint('capsule', '보급 캡슐! 파란 그림자 자리에 아이템이 떨어져요');
+    GH.Sfx.warn();
+    this.tweens.add({
+      targets: cap, y: gy - 18, delay: cc.warn - 350, duration: 350, ease: 'Quad.In',
+      onComplete: () => {
+        shadow.destroy(); cap.destroy();
+        if (this.cleared) return;
+        this.burst(x, gy - 18, 14, GH.COLORS.neonYellow);
+        this.cameras.main.shake(80, 0.004);
+        GH.Items.spawn(this, x, gy - 30, type);
+        GH.Run.itemEvent('capsule', type);
+      },
+    });
+    this.scheduleCapsule(cc.interval);
   }
 
   // 보스가 다음 패턴을 외침 (예고의 일부)
